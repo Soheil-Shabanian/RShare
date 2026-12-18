@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    // io::{BufReader, Cursor, Read, Write},
     io::{BufReader, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -21,7 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as AsyncBufReader},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::Mutex,
+    sync::{mpsc, Mutex},
     time,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -33,6 +32,7 @@ const MAX_CONTROL_FRAME: usize = 1024 * 1024;
 const APP_DIR: &str = "RShare";
 const APP_ID: &str = "rshare-v1";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+type StdinLines = tokio::io::Lines<AsyncBufReader<tokio::io::Stdin>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Beacon {
@@ -282,7 +282,7 @@ async fn save_trust(peer: &str, fingerprint: &str) -> Result<()> {
     Ok(())
 }
 
-async fn check_trust(peer: &str, fingerprint: &str) -> Result<()> {
+async fn check_trust(peer: &str, fingerprint: &str, lines: &mut StdinLines) -> Result<()> {
     let path = app_dir()?.join("trusted-peers.json");
     let store = if path.exists() { serde_json::from_slice::<TrustStore>(&tokio::fs::read(path).await?)? } else { TrustStore::default() };
     if let Some(old) = store.fingerprints.get(peer) {
@@ -292,57 +292,57 @@ async fn check_trust(peer: &str, fingerprint: &str) -> Result<()> {
     println!("\nNew device certificate fingerprint for {peer}:\n{fingerprint}");
     print!("Verify this fingerprint with the other device, then trust it? [y/N]: ");
     std::io::stdout().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
+    let answer = lines.next_line().await?.unwrap_or_default();
     if !answer.trim().eq_ignore_ascii_case("y") { bail!("device not trusted; connection closed"); }
     save_trust(peer, fingerprint).await?;
     Ok(())
 }
 
-async fn handle_incoming(stream: TcpStream, acceptor: TlsAcceptor, save_path: PathBuf) -> Result<()> {
-    let addr = stream.peer_addr()?;
-    let tls = acceptor.accept(stream).await.context("TLS handshake failed")?;
-    let peer = addr.ip().to_string();
-    println!("\n\x1b[32mSecure connection established from {peer}\x1b[0m");
-    let (_read, _write) = tokio::io::split(tls);
-    // Incoming side receives. The peer identity is not assumed from the IP address.
-    receive_session(_read, peer, save_path).await
-}
-
-async fn run_listener(acceptor: TlsAcceptor, save_path: PathBuf) -> Result<()> {
+async fn run_listener(
+    acceptor: TlsAcceptor,
+    incoming_tx: mpsc::Sender<tokio_rustls::server::TlsStream<TcpStream>>,
+) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", TCP_PORT)).await?;
     println!("Listening for secure connections on TCP {TCP_PORT}");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, addr) = listener.accept().await?;
         stream.set_nodelay(true)?;
         let acceptor = acceptor.clone();
-        let dir = save_path.clone();
+        let tx = incoming_tx.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_incoming(stream, acceptor, dir).await { eprintln!("Incoming connection error: {e:#}"); }
+            let result = time::timeout(Duration::from_secs(12), acceptor.accept(stream)).await;
+            match result {
+                Ok(Ok(tls)) => {
+                    println!("\n\x1b[32mSecure connection established from {}\x1b[0m", addr.ip());
+                    if tx.send(tls).await.is_err() {
+                        eprintln!("Incoming session could not be handed to the command loop.");
+                    }
+                }
+                Ok(Err(e)) => eprintln!("TLS handshake from {} failed: {e}", addr.ip()),
+                Err(_) => eprintln!("TLS handshake from {} timed out", addr.ip()),
+            }
         });
     }
 }
 
 async fn run_discovery(name: String, peers: Arc<Mutex<HashMap<String, Peer>>>) -> Result<()> {
-    // One stable receiver per device. Replies are sent to the peer's discovery
-    // port (not its ephemeral beacon source port), making one-way broadcasts
-    // sufficient to establish discovery in both directions on hotspot networks.
-    let receiver = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await
-        .context("cannot bind UDP discovery receiver; another RShare instance may be running")?;
-    let global_sender = UdpSocket::bind(("0.0.0.0", 0)).await?;
-    global_sender.set_broadcast(true)?;
+    // Send and receive from the same fixed UDP port. This is important on
+    // Android hotspots: peers reply to the beacon's source port (60001),
+    // rather than to an unrelated ephemeral sender port.
+    let receiver = Arc::new(
+        UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await
+            .context("cannot bind UDP discovery port; another RShare instance may be running")?,
+    );
+    receiver.set_broadcast(true)?;
 
-    // Bind additional send sockets to each local IPv4 interface. This avoids
-    // relying on Windows/Android routing to choose the correct Wi-Fi adapter.
-    let mut interface_senders: Vec<(UdpSocket, std::net::Ipv4Addr)> = Vec::new();
+    let mut broadcasts = vec![std::net::Ipv4Addr::BROADCAST];
     if let Ok(interfaces) = if_addrs::get_if_addrs() {
         for iface in interfaces {
             if let if_addrs::IfAddr::V4(v4) = iface.addr {
-                if v4.ip.is_loopback() || v4.ip.is_unspecified() { continue; }
-                if let Some(broadcast) = v4.broadcast {
-                    if let Ok(socket) = UdpSocket::bind((v4.ip, 0)).await {
-                        if socket.set_broadcast(true).is_ok() {
-                            interface_senders.push((socket, broadcast));
+                if !v4.ip.is_loopback() && !v4.ip.is_unspecified() {
+                    if let Some(broadcast) = v4.broadcast {
+                        if !broadcasts.contains(&broadcast) {
+                            broadcasts.push(broadcast);
                         }
                     }
                 }
@@ -350,6 +350,7 @@ async fn run_discovery(name: String, peers: Arc<Mutex<HashMap<String, Peer>>>) -
         }
     }
 
+    let sender = receiver.clone();
     let beacon_name = name.clone();
     tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_secs(2));
@@ -364,9 +365,8 @@ async fn run_discovery(name: String, peers: Arc<Mutex<HashMap<String, Peer>>>) -
                 reply: false,
             };
             if let Ok(bytes) = serde_json::to_vec(&beacon) {
-                let _ = global_sender.send_to(&bytes, ("255.255.255.255", DISCOVERY_PORT)).await;
-                for (socket, broadcast) in &interface_senders {
-                    let _ = socket.send_to(&bytes, (*broadcast, DISCOVERY_PORT)).await;
+                for broadcast in &broadcasts {
+                    let _ = sender.send_to(&bytes, (*broadcast, DISCOVERY_PORT)).await;
                 }
             }
         }
@@ -378,8 +378,6 @@ async fn run_discovery(name: String, peers: Arc<Mutex<HashMap<String, Peer>>>) -
         let Ok(beacon) = serde_json::from_slice::<Beacon>(&buf[..n]) else { continue; };
         if beacon.app != APP_ID || beacon.name == name || beacon.port == 0 { continue; }
 
-        // Reply once to an announcement. A reply is never answered again, so
-        // this cannot create an endless reply loop.
         if !beacon.reply {
             let response = Beacon {
                 app: APP_ID.into(),
@@ -390,11 +388,11 @@ async fn run_discovery(name: String, peers: Arc<Mutex<HashMap<String, Peer>>>) -
                 reply: true,
             };
             if let Ok(bytes) = serde_json::to_vec(&response) {
+                // Reply directly to the sender's fixed discovery port.
                 let _ = receiver.send_to(&bytes, SocketAddr::new(addr.ip(), DISCOVERY_PORT)).await;
             }
         }
 
-        // Key by endpoint rather than hostname: hostnames are not guaranteed unique.
         let key = format!("{}:{}", addr.ip(), beacon.port);
         let peer = Peer {
             name: format!("{} (v{})", beacon.name, beacon.version),
@@ -407,21 +405,20 @@ async fn run_discovery(name: String, peers: Arc<Mutex<HashMap<String, Peer>>>) -
     }
 }
 
-async fn connect_peer(peer: Peer, connector: TlsConnector, save_path: PathBuf) -> Result<()> {
-    let stream = TcpStream::connect(peer.addr).await.with_context(|| format!("cannot connect to {}", peer.addr))?;
-    stream.set_nodelay(true)?;
-    let server_name = ServerName::try_from("localhost".to_string()).map_err(|_| anyhow!("invalid TLS server name"))?;
-    let tls = connector.connect(server_name, stream).await.context("TLS handshake failed")?;
-    let certs = tls.get_ref().1.peer_certificates().ok_or_else(|| anyhow!("peer did not provide a certificate"))?;
-    let fingerprint = hex::encode(Sha256::digest(certs[0].as_ref()));
-    check_trust(&peer.name, &fingerprint).await?;
-    println!("\x1b[32mConnected securely to {} ({})\x1b[0m", peer.name, peer.addr);
-
-    let (read_half, mut write_half) = tokio::io::split(tls);
-    let mut receiver = tokio::spawn(receive_session(read_half, peer.name.clone(), save_path));
+async fn interactive_session<S>(
+    stream: S,
+    peer_name: String,
+    save_path: PathBuf,
+    lines: &mut StdinLines,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut receiver = tokio::spawn(receive_session(read_half, peer_name.clone(), save_path));
+    println!("\nConnected session with {peer_name}");
     println!("Commands:  t <message> | f <file-path> | exit");
-    let stdin = tokio::io::stdin();
-    let mut lines = AsyncBufReader::new(stdin).lines();
+
     loop {
         print!("\x1b[1;36m$>\x1b[0m ");
         std::io::stdout().flush()?;
@@ -437,14 +434,13 @@ async fn connect_peer(peer: Peer, connector: TlsConnector, save_path: PathBuf) -
             line_result = lines.next_line() => {
                 let Some(line) = line_result? else {
                     let _ = write_frame(&mut write_half, &Frame::Exit).await;
+                    receiver.abort();
                     break;
                 };
                 let line = line.trim();
                 if line.eq_ignore_ascii_case("exit") {
-                    // Notify the remote endpoint, then allow its Exit response / EOF
-                    // to reach the receiver before closing our side.
                     let _ = write_frame(&mut write_half, &Frame::Exit).await;
-                    match time::timeout(Duration::from_secs(2), &mut receiver).await {
+                    match time::timeout(Duration::from_secs(3), &mut receiver).await {
                         Ok(Ok(Ok(()))) => {},
                         Ok(Ok(Err(e))) => eprintln!("Remote session ended: {e:#}"),
                         Ok(Err(e)) => eprintln!("Receiver task stopped: {e}"),
@@ -466,11 +462,34 @@ async fn connect_peer(peer: Peer, connector: TlsConnector, save_path: PathBuf) -
     Ok(())
 }
 
-async fn connect_manual(connector: TlsConnector, save_path: PathBuf) -> Result<()> {
+async fn connect_peer(
+    peer: Peer,
+    connector: TlsConnector,
+    save_path: PathBuf,
+    lines: &mut StdinLines,
+) -> Result<()> {
+    println!("Connecting to {} ({})...", peer.name, peer.addr);
+    let stream = time::timeout(Duration::from_secs(8), TcpStream::connect(peer.addr))
+        .await
+        .map_err(|_| anyhow!("connection timed out: {}", peer.addr))?
+        .with_context(|| format!("cannot connect to {}; check firewall and TCP port {TCP_PORT}", peer.addr))?;
+    stream.set_nodelay(true)?;
+    let server_name = ServerName::try_from("localhost".to_string()).map_err(|_| anyhow!("invalid TLS server name"))?;
+    let tls = time::timeout(Duration::from_secs(12), connector.connect(server_name, stream))
+        .await
+        .map_err(|_| anyhow!("TLS handshake timed out"))?
+        .context("TLS handshake failed")?;
+    let certs = tls.get_ref().1.peer_certificates().ok_or_else(|| anyhow!("peer did not provide a certificate"))?;
+    let fingerprint = hex::encode(Sha256::digest(certs[0].as_ref()));
+    check_trust(&peer.name, &fingerprint, lines).await?;
+    println!("\x1b[32mConnected securely to {} ({})\x1b[0m", peer.name, peer.addr);
+    interactive_session(tls, peer.name, save_path, lines).await
+}
+
+async fn connect_manual(connector: TlsConnector, save_path: PathBuf, lines: &mut StdinLines) -> Result<()> {
     print!("Enter device IP (optionally IP:PORT, default port {TCP_PORT}): ");
     std::io::stdout().flush()?;
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
+    let input = lines.next_line().await?.unwrap_or_default();
     let input = input.trim();
     if input.is_empty() { bail!("IP address cannot be empty"); }
     let addr: SocketAddr = if let Ok(addr) = input.parse() {
@@ -480,10 +499,10 @@ async fn connect_manual(connector: TlsConnector, save_path: PathBuf) -> Result<(
         SocketAddr::new(ip, TCP_PORT)
     };
     let peer = Peer { name: addr.ip().to_string(), addr, last_seen: std::time::Instant::now() };
-    connect_peer(peer, connector, save_path).await
+    connect_peer(peer, connector, save_path, lines).await
 }
 
-async fn choose_peer(peers: Arc<Mutex<HashMap<String, Peer>>>) -> Result<Option<Peer>> {
+async fn choose_peer(peers: Arc<Mutex<HashMap<String, Peer>>>, lines: &mut StdinLines) -> Result<Option<Peer>> {
     let mut list: Vec<Peer> = peers.lock().await.values().cloned().collect();
     list.retain(|p| p.last_seen.elapsed() < Duration::from_secs(12));
     list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -492,7 +511,7 @@ async fn choose_peer(peers: Arc<Mutex<HashMap<String, Peer>>>) -> Result<Option<
     for (i, p) in list.iter().enumerate() { println!("  [{}] {}  {}", i + 1, p.name, p.addr.ip()); }
     print!("Select device number (0 = cancel): ");
     std::io::stdout().flush()?;
-    let mut input = String::new(); std::io::stdin().read_line(&mut input)?;
+    let input = lines.next_line().await?.unwrap_or_default();
     let index: usize = input.trim().parse().unwrap_or(0);
     if index == 0 || index > list.len() { return Ok(None); }
     Ok(Some(list[index - 1].clone()))
@@ -512,15 +531,32 @@ async fn main() -> Result<()> {
     let (acceptor, connector) = load_or_create_tls()?;
     let save_path = save_dir()?;
     let peers: Arc<Mutex<HashMap<String, Peer>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (incoming_tx, mut incoming_rx) = mpsc::channel(8);
 
-    tokio::spawn(run_listener(acceptor, save_path.clone()));
-    tokio::spawn(run_discovery(name.clone(), peers.clone()));
+    tokio::spawn(async move {
+        if let Err(e) = run_listener(acceptor, incoming_tx).await {
+            eprintln!("Listener stopped: {e:#}");
+        }
+    });
+    {
+        let peers = peers.clone();
+        let name = name.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_discovery(name, peers).await {
+                eprintln!("Discovery stopped: {e:#}");
+            }
+        });
+    }
+
     println!("\n\x1b[1;36m╔══════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[1;36m║                 RShare                   ║\x1b[0m");
     println!("\x1b[1;36m║       \x1b[1;32mSecure Peer-to-Peer LAN\x1b[1;36m             ║\x1b[0m");
     println!("\x1b[1;36m╚══════════════════════════════════════════╝\x1b[0m");
     println!("\x1b[1mRShare v{APP_VERSION}\x1b[0m\nDevice: \x1b[1;33m{name}\x1b[0m\nTCP: {TCP_PORT} | Discovery: UDP {DISCOVERY_PORT}\nSave directory: {}", save_path.display());
     println!("\nKeep this program open on both devices. Discovery may take a few seconds.");
+
+    let stdin = tokio::io::stdin();
+    let mut lines = AsyncBufReader::new(stdin).lines();
     loop {
         println!("\n\x1b[1;34m┌────────────── RShare Menu ──────────────┐\x1b[0m");
         println!("  \x1b[1;32m[1]\x1b[0m  Discover / list devices");
@@ -529,24 +565,49 @@ async fn main() -> Result<()> {
         println!("  \x1b[1;32m[4]\x1b[0m  Show save directory");
         println!("  \x1b[1;31m[0]\x1b[0m  Exit");
         println!("\x1b[1;34m└────────────────────────────────────────┘\x1b[0m");
-        print!("\x1b[1;35mRShare $>\x1b[0m "); std::io::stdout().flush()?;
-        let mut choice = String::new(); std::io::stdin().read_line(&mut choice)?;
-        match choice.trim() {
-            "1" => {
-                time::sleep(Duration::from_millis(500)).await;
-                let map = peers.lock().await;
-                let mut list: Vec<_> = map.values().filter(|p| p.last_seen.elapsed() < Duration::from_secs(12)).collect();
-                list.sort_by(|a,b| a.name.cmp(&b.name));
-                if list.is_empty() { println!("No devices found."); }
-                for (i,p) in list.iter().enumerate() { println!("[{}] {} — {}", i+1, p.name, p.addr.ip()); }
+        print!("\x1b[1;35mRShare $>\x1b[0m ");
+        std::io::stdout().flush()?;
+
+        enum MenuEvent {
+            Incoming(Option<tokio_rustls::server::TlsStream<TcpStream>>),
+            Input(std::io::Result<Option<String>>),
+        }
+        let event = tokio::select! {
+            incoming = incoming_rx.recv() => MenuEvent::Incoming(incoming),
+            line = lines.next_line() => MenuEvent::Input(line),
+        };
+        match event {
+            MenuEvent::Incoming(Some(tls)) => {
+                let peer_ip = tls.get_ref().0.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "peer".into());
+                if let Err(e) = interactive_session(tls, peer_ip, save_path.clone(), &mut lines).await {
+                    eprintln!("Incoming session ended: {e:#}");
+                }
             }
-            "2" => if let Some(peer) = choose_peer(peers.clone()).await? {
-                if let Err(e) = connect_peer(peer, connector.clone(), save_path.clone()).await { eprintln!("Connection ended: {e:#}"); }
-            },
-            "3" => if let Err(e) = connect_manual(connector.clone(), save_path.clone()).await { eprintln!("Connection ended: {e:#}"); },
-            "4" => println!("{}", save_path.display()),
-            "0" => break,
-            _ => println!("Invalid option"),
+            MenuEvent::Incoming(None) => break,
+            MenuEvent::Input(line) => {
+                let Some(choice) = line? else { break; };
+                match choice.trim() {
+                    "1" => {
+                        time::sleep(Duration::from_millis(500)).await;
+                        let map = peers.lock().await;
+                        let mut list: Vec<_> = map.values().filter(|p| p.last_seen.elapsed() < Duration::from_secs(12)).collect();
+                        list.sort_by(|a,b| a.name.cmp(&b.name));
+                        if list.is_empty() { println!("No devices found."); }
+                        for (i,p) in list.iter().enumerate() { println!("[{}] {} — {}", i+1, p.name, p.addr.ip()); }
+                    }
+                    "2" => if let Some(peer) = choose_peer(peers.clone(), &mut lines).await? {
+                        if let Err(e) = connect_peer(peer, connector.clone(), save_path.clone(), &mut lines).await {
+                            eprintln!("Connection ended: {e:#}");
+                        }
+                    },
+                    "3" => if let Err(e) = connect_manual(connector.clone(), save_path.clone(), &mut lines).await {
+                        eprintln!("Connection ended: {e:#}");
+                    },
+                    "4" => println!("{}", save_path.display()),
+                    "0" => break,
+                    _ => println!("Invalid option"),
+                }
+            }
         }
     }
     println!("Goodbye.");
