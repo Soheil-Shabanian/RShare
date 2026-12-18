@@ -4,7 +4,7 @@ Secure peer-to-peer file and text transfer over a local network.
 
 ## Version
 
-`0.2.0` (Semantic Versioning)
+`0.3.0` (Semantic Versioning)
 
 ## Build
 
@@ -29,7 +29,7 @@ Keep RShare running on both devices. Both devices should be on the same LAN/Wi-F
 ## Network ports
 
 - TCP `60000`: secure transfer sessions
-- UDP `60001`: device discovery broadcasts
+- UDP `60001`: device discovery broadcasts and one-shot unicast discovery replies
 
 Allow these ports through the host firewall on trusted private networks. Wi-Fi client/AP isolation, guest Wi-Fi, VPN routing, and network firewall policies can prevent discovery or direct connections. In those cases, use **Connect manually by IP**; manual connection still requires the TCP port to be reachable.
 
@@ -52,3 +52,9 @@ cd ~/projects
 # copy/extract the project here
 cargo build --release
 ```
+
+## Version 0.3.0 changes
+
+- Remote disconnect is detected while waiting for shell input; entering `exit` sends a disconnect frame to the other device.
+- Shell and menu prompts use colored `RShare $>` / `$>` indicators.
+- Discovery sends from each active IPv4 interface and replies directly to peers, improving discovery on mobile hotspots and asymmetric broadcast networks.

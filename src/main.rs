@@ -41,6 +41,8 @@ struct Beacon {
     port: u16,
     nonce: u64,
     version: String,
+    #[serde(default)]
+    reply: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -322,36 +324,49 @@ async fn run_listener(acceptor: TlsAcceptor, save_path: PathBuf) -> Result<()> {
 }
 
 async fn run_discovery(name: String, peers: Arc<Mutex<HashMap<String, Peer>>>) -> Result<()> {
-    // Keep receive and transmit sockets separate. This avoids relying on
-    // broadcast loopback behavior of a single socket across operating systems.
+    // One stable receiver per device. Replies are sent to the peer's discovery
+    // port (not its ephemeral beacon source port), making one-way broadcasts
+    // sufficient to establish discovery in both directions on hotspot networks.
     let receiver = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await
         .context("cannot bind UDP discovery receiver; another RShare instance may be running")?;
-    let sender = UdpSocket::bind(("0.0.0.0", 0)).await?;
-    sender.set_broadcast(true)?;
+    let global_sender = UdpSocket::bind(("0.0.0.0", 0)).await?;
+    global_sender.set_broadcast(true)?;
+
+    // Bind additional send sockets to each local IPv4 interface. This avoids
+    // relying on Windows/Android routing to choose the correct Wi-Fi adapter.
+    let mut interface_senders: Vec<(UdpSocket, std::net::Ipv4Addr)> = Vec::new();
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for iface in interfaces {
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                if v4.ip.is_loopback() || v4.ip.is_unspecified() { continue; }
+                if let Some(broadcast) = v4.broadcast {
+                    if let Ok(socket) = UdpSocket::bind((v4.ip, 0)).await {
+                        if socket.set_broadcast(true).is_ok() {
+                            interface_senders.push((socket, broadcast));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let beacon_name = name.clone();
-    let send_socket = sender;
     tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_secs(2));
         loop {
             interval.tick().await;
             let beacon = Beacon {
-                app: APP_ID.into(), name: beacon_name.clone(), port: TCP_PORT,
-                nonce: rand::random(), version: APP_VERSION.into(),
+                app: APP_ID.into(),
+                name: beacon_name.clone(),
+                port: TCP_PORT,
+                nonce: rand::random(),
+                version: APP_VERSION.into(),
+                reply: false,
             };
             if let Ok(bytes) = serde_json::to_vec(&beacon) {
-                // Global broadcast works on simple home LANs. Directed broadcasts
-                // improve discovery on networks that filter 255.255.255.255.
-                let _ = send_socket.send_to(&bytes, ("255.255.255.255", DISCOVERY_PORT)).await;
-                if let Ok(interfaces) = if_addrs::get_if_addrs() {
-                    for iface in interfaces {
-                        if let if_addrs::IfAddr::V4(v4) = iface.addr {
-                            if v4.ip.is_loopback() || v4.ip.is_unspecified() { continue; }
-                            if let Some(broadcast) = v4.broadcast {
-                                let _ = send_socket.send_to(&bytes, (broadcast, DISCOVERY_PORT)).await;
-                            }
-                        }
-                    }
+                let _ = global_sender.send_to(&bytes, ("255.255.255.255", DISCOVERY_PORT)).await;
+                for (socket, broadcast) in &interface_senders {
+                    let _ = socket.send_to(&bytes, (*broadcast, DISCOVERY_PORT)).await;
                 }
             }
         }
@@ -362,6 +377,23 @@ async fn run_discovery(name: String, peers: Arc<Mutex<HashMap<String, Peer>>>) -
         let (n, addr) = receiver.recv_from(&mut buf).await?;
         let Ok(beacon) = serde_json::from_slice::<Beacon>(&buf[..n]) else { continue; };
         if beacon.app != APP_ID || beacon.name == name || beacon.port == 0 { continue; }
+
+        // Reply once to an announcement. A reply is never answered again, so
+        // this cannot create an endless reply loop.
+        if !beacon.reply {
+            let response = Beacon {
+                app: APP_ID.into(),
+                name: name.clone(),
+                port: TCP_PORT,
+                nonce: rand::random(),
+                version: APP_VERSION.into(),
+                reply: true,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&response) {
+                let _ = receiver.send_to(&bytes, SocketAddr::new(addr.ip(), DISCOVERY_PORT)).await;
+            }
+        }
+
         // Key by endpoint rather than hostname: hostnames are not guaranteed unique.
         let key = format!("{}:{}", addr.ip(), beacon.port);
         let peer = Peer {
@@ -386,25 +418,51 @@ async fn connect_peer(peer: Peer, connector: TlsConnector, save_path: PathBuf) -
     println!("\x1b[32mConnected securely to {} ({})\x1b[0m", peer.name, peer.addr);
 
     let (read_half, mut write_half) = tokio::io::split(tls);
-    let receiver = tokio::spawn(receive_session(read_half, peer.name.clone(), save_path));
+    let mut receiver = tokio::spawn(receive_session(read_half, peer.name.clone(), save_path));
     println!("Commands:  t <message> | f <file-path> | exit");
     let stdin = tokio::io::stdin();
     let mut lines = AsyncBufReader::new(stdin).lines();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line == "exit" {
-            let _ = write_frame(&mut write_half, &Frame::Exit).await;
-            break;
-        } else if let Some(text) = line.strip_prefix("t ") {
-            write_frame(&mut write_half, &Frame::Text { text: text.to_string() }).await?;
-        } else if let Some(path) = line.strip_prefix("f ") {
-            let path = PathBuf::from(path.trim_matches('"'));
-            if let Err(e) = send_file(&mut write_half, &path).await { eprintln!("Send failed: {e:#}"); }
-        } else if !line.is_empty() {
-            println!("Unknown command. Use t, f or exit.");
+    loop {
+        print!("\x1b[1;36m$>\x1b[0m ");
+        std::io::stdout().flush()?;
+        tokio::select! {
+            remote = &mut receiver => {
+                match remote {
+                    Ok(Ok(())) => println!("\nRemote device disconnected."),
+                    Ok(Err(e)) => eprintln!("\nConnection ended: {e:#}"),
+                    Err(e) => eprintln!("\nReceiver task stopped: {e}"),
+                }
+                break;
+            }
+            line_result = lines.next_line() => {
+                let Some(line) = line_result? else {
+                    let _ = write_frame(&mut write_half, &Frame::Exit).await;
+                    break;
+                };
+                let line = line.trim();
+                if line.eq_ignore_ascii_case("exit") {
+                    // Notify the remote endpoint, then allow its Exit response / EOF
+                    // to reach the receiver before closing our side.
+                    let _ = write_frame(&mut write_half, &Frame::Exit).await;
+                    match time::timeout(Duration::from_secs(2), &mut receiver).await {
+                        Ok(Ok(Ok(()))) => {},
+                        Ok(Ok(Err(e))) => eprintln!("Remote session ended: {e:#}"),
+                        Ok(Err(e)) => eprintln!("Receiver task stopped: {e}"),
+                        Err(_) => receiver.abort(),
+                    }
+                    println!("Disconnected.");
+                    break;
+                } else if let Some(text) = line.strip_prefix("t ") {
+                    write_frame(&mut write_half, &Frame::Text { text: text.to_string() }).await?;
+                } else if let Some(path) = line.strip_prefix("f ") {
+                    let path = PathBuf::from(path.trim_matches('"'));
+                    if let Err(e) = send_file(&mut write_half, &path).await { eprintln!("Send failed: {e:#}"); }
+                } else if !line.is_empty() {
+                    println!("Unknown command. Use t, f or exit.");
+                }
+            }
         }
     }
-    receiver.abort();
     Ok(())
 }
 
@@ -457,12 +515,21 @@ async fn main() -> Result<()> {
 
     tokio::spawn(run_listener(acceptor, save_path.clone()));
     tokio::spawn(run_discovery(name.clone(), peers.clone()));
-    println!("\n╔══════════════════════════════════════════╗\n║                RShare                ║\n║       Secure Peer-to-Peer LAN             ║\n╚══════════════════════════════════════════╝");
-    println!("RShare v{APP_VERSION}\nDevice: {name}\nTCP: {TCP_PORT} | Discovery: UDP {DISCOVERY_PORT}\nSave directory: {}", save_path.display());
+    println!("\n\x1b[1;36m╔══════════════════════════════════════════╗\x1b[0m");
+    println!("\x1b[1;36m║                 RShare                   ║\x1b[0m");
+    println!("\x1b[1;36m║       \x1b[1;32mSecure Peer-to-Peer LAN\x1b[1;36m             ║\x1b[0m");
+    println!("\x1b[1;36m╚══════════════════════════════════════════╝\x1b[0m");
+    println!("\x1b[1mRShare v{APP_VERSION}\x1b[0m\nDevice: \x1b[1;33m{name}\x1b[0m\nTCP: {TCP_PORT} | Discovery: UDP {DISCOVERY_PORT}\nSave directory: {}", save_path.display());
     println!("\nKeep this program open on both devices. Discovery may take a few seconds.");
     loop {
-        println!("\n[1] Discover / list devices\n[2] Connect to discovered device\n[3] Connect manually by IP\n[4] Show save directory\n[0] Exit");
-        print!("> "); std::io::stdout().flush()?;
+        println!("\n\x1b[1;34m┌────────────── RShare Menu ──────────────┐\x1b[0m");
+        println!("  \x1b[1;32m[1]\x1b[0m  Discover / list devices");
+        println!("  \x1b[1;32m[2]\x1b[0m  Connect to discovered device");
+        println!("  \x1b[1;32m[3]\x1b[0m  Connect manually by IP");
+        println!("  \x1b[1;32m[4]\x1b[0m  Show save directory");
+        println!("  \x1b[1;31m[0]\x1b[0m  Exit");
+        println!("\x1b[1;34m└────────────────────────────────────────┘\x1b[0m");
+        print!("\x1b[1;35mRShare $>\x1b[0m "); std::io::stdout().flush()?;
         let mut choice = String::new(); std::io::stdin().read_line(&mut choice)?;
         match choice.trim() {
             "1" => {
