@@ -1,4 +1,5 @@
 <div align="center">
+<img width="637" height="372" alt="Screenshot 2026-12-19 201928" src="https://github.com/user-attachments/assets/a410311f-90d4-40b9-8f1e-623f39d448d9" />
 
 # RShare
 
