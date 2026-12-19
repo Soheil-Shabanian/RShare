@@ -23,6 +23,32 @@ RShare is a lightweight terminal application for transferring files and text dir
 - **Safe file handling** — received files are saved under the `RShare` download folder; existing files are not overwritten.
 - **Interactive terminal UI** — simple colored menu and command prompt.
 
+
+# Installation
+<details><summery><strong>Windows and Termux</strong></summery>
+  
+## Windows
+1. Just run ``rshare-windows-x86_64.exe`` and use it.
+
+## Termux
+1. Download the ``installer_termux.sh`` from the release assets.
+2. Open the termux.
+3. Go to the folder where the file was downloaded. For example:
+   
+   ```shell
+   cd /storage/emulated/0/download/
+   ```
+4. Then run this:
+   ```shell
+   bash installer_termux.sh
+   ```
+5. Now every time you want to run ``rshare``, just type:
+    ```shell
+   rshare
+   ```
+
+</details>
+
 ## Requirements
 
 - Rust toolchain **1.85 or newer**.
