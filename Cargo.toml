@@ -1,6 +1,6 @@
 [package]
 name = "rshare"
-version = "0.5.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.85"
 description = "Encrypted peer-to-peer file and text transfer over a local network"
