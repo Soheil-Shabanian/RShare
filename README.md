@@ -5,7 +5,7 @@
 **Fast, peer-to-peer file and text sharing over your local network.**
 
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/Soheil-Shabanian/RShare/releases/tag/v0.4.0)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue)](https://github.com/Soheil-Shabanian/RShare/releases/tag/v0.5.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 </div>
@@ -77,7 +77,7 @@ cargo run --release -- --version
 1. Start RShare on both devices.
 2. Choose **Discover / list devices** to view detected peers.
 3. Choose **Connect to discovered device** and select a peer, or use **Connect manually by IP**.
-4. On the first connection, compare the displayed SHA-256 certificate fingerprint with the other device through a trusted channel. Accept it only if it matches.
+4. On the first connection, **both** devices display the other's SHA-256 certificate fingerprint. Compare it with the other device through a trusted channel and answer `y` only if it matches. The session starts only when both sides accept.
 5. After connecting, use the session commands below.
 
 ### Session commands
@@ -126,7 +126,7 @@ If a file with the same name already exists, RShare creates a new filename rathe
 - On first connection, RShare displays the remote certificate's SHA-256 fingerprint. Verify it independently before trusting the device.
 - A changed fingerprint for a previously trusted peer is treated as a security warning. Do not accept a replacement fingerprint unless you have verified the peer's identity.
 - The trust list and local TLS identity are stored in the application's local data directory.
-- **Important:** fingerprint verification is performed by the connecting side. The current protocol does not provide mutual client-certificate authentication, so do not treat it as proof that both endpoints have authenticated each other.
+- Verification is mutual: both devices present a certificate, both users are asked to verify the other's fingerprint, and the session starts only if **both** accept. If either side answers "No", errors, or does not answer within 120 seconds, the connection is closed. Both devices must run RShare 0.5.0 or newer.
 - RShare is intended for trusted local networks. Do not expose its listening port directly to the public internet.
 
 ## Troubleshooting

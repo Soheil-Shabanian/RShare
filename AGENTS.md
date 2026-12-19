@@ -1,100 +1,73 @@
-
 # AGENTS.md
 
-# RShare - AI Development Guidelines
+Instructions for AI coding agents working on RShare. Read this file first, then
+`docs/AI_CONTEXT.md` (what is true about the project) and `docs/ARCHITECTURE.md`
+(how it works). When docs and code disagree, **the code wins**; fix the docs.
 
-## 1. Project Overview
+## Project in one paragraph
+RShare is a single-binary Rust CLI (`src/main.rs`, ~700 lines, crate `rshare`,
+edition 2021, MSRV 1.85) that sends files and text between two devices on a LAN.
+UDP beacons (port 60001) discover peers; a TLS 1.3 connection (TCP 60000, rustls
++ ring, self-signed certs, mutual auth) carries length-prefixed JSON frames and
+raw file bytes. Trust is trust-on-first-use by SHA-256 certificate fingerprint.
 
-RShare is a cross-platform peer-to-peer file sharing
-application written in Rust.
+## Commands
+```bash
+cargo build
+cargo test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo run --release            # interactive; run on two devices to test end to end
+cargo run --release -- --version
+```
+Always run `cargo test` and `cargo clippy` after changes. End-to-end checks need
+two instances on different machines/ports-reachable hosts (see "Testing" below).
 
-The application is designed to transfer files and text
-between devices over a local network (LAN / Wi-Fi).
+## Security invariants (never break these)
+1. **No session before mutual verification.** `interactive_session` must only run
+   after `verify_peer_mutually` returned `Ok` on that side. Both the connecting
+   path (`connect_peer`) and the listening path (`main`, `MenuEvent::Incoming`)
+   must go through it.
+2. **Both users decide.** The session starts only if the local user accepted the
+   peer fingerprint AND the peer sent `Verdict { accepted: true }`.
+3. **Fail closed.** Rejection, any error, an unexpected frame, EOF or timeout
+   during verification closes the connection. Never default to "accepted".
+4. **Never weaken TLS.** The custom verifiers (`TrustOnFirstUseVerifier`,
+   `TrustOnFirstUseClientVerifier`) intentionally skip chain validation because
+   identity is pinned by fingerprint instead; they MUST keep verifying handshake
+   signatures. Do not make them accept signatures unchecked, do not downgrade
+   from TLS 1.3, do not add a "skip verification" flag.
+5. **A changed fingerprint for a known peer is a hard error** (`check_trust`);
+   never auto-update `trusted-peers.json`.
+6. **Treat all received data as hostile**: filenames go through `safe_filename`,
+   destinations through `unique_destination` (never overwrite), data is written
+   to a `.rshare-*.part` temp file and renamed only after the SHA-256 matches.
+7. No secrets in logs. Never commit `identity-key.pem` or user trust stores.
 
-Target platforms:
-- Windows
-- Linux
-- Android (Termux)
+## Conventions
+- Keep changes minimal; don't rewrite or reformat unrelated code.
+- No `unwrap()`/`expect()` outside tests (the one startup `expect` for the crypto
+  provider is the exception). Return `anyhow::Result` with `.context(..)`.
+- Don't block the Tokio runtime (hashing in `sha256_file` is synchronous: known).
+- Stdin is shared: there is one `StdinLines` created in `main`; pass `&mut lines`
+  down, never create a second reader.
+- Changing the wire format (`Frame`, TLS config, beacon fields) is a **protocol
+  break**: bump the version in `Cargo.toml`/`Cargo.lock`, note it in
+  `CHANGELOG.md`, and update `docs/ARCHITECTURE.md` and the README.
+- New dependencies need a stated reason.
+- Add a unit test for every new pure function (see `mod tests` in `main.rs`).
 
-## 2. Core Technologies
+## Testing notes
+- Unit tests cover filename safety, unique destinations, hashing, frame JSON.
+- The handshake/verification path needs stdin and two peers, so it is tested
+  manually: (a) both answer `y` -> session starts on both; (b) either answers
+  `N` -> **both** sides close, neither gets a session; (c) one side never
+  answers -> the other closes after 120 s; (d) change a peer's identity files ->
+  "fingerprint changed" error.
+- Two instances on one machine conflict on fixed ports 60000/60001; use two hosts
+  or containers/VMs.
 
-- Rust
-- Tokio (Asynchronous Runtime)
-- TCP (Data Transport)
-- TLS 1.3
-- rustls
-- SHA-256 (File Integrity Verification)
-- UDP (Device Discovery)
-
-## 3. Development Principles
-
-- Follow Rust best practices.
-- Prefer clean, modular and maintainable code.
-- Use asynchronous programming where appropriate.
-- Avoid unnecessary dependencies.
-- Avoid unnecessary code duplication.
-- Keep platform-specific code isolated.
-- Preserve backward compatibility unless explicitly requested.
-
-## 4. Architecture Rules
-
-- Keep networking logic separate from the CLI.
-- Keep file transfer logic modular.
-- Separate device discovery from data transport.
-- Handle network errors explicitly.
-- Avoid blocking operations inside async tasks.
-- Manage Tokio tasks and their cancellation correctly.
-
-## 5. Security Rules
-
-- Never disable TLS verification to fix connection issues.
-- Never hardcode credentials, private keys or secrets.
-- Validate received data.
-- Verify file integrity using SHA-256.
-- Do not expose sensitive information in logs.
-
-## 6. Cross-Platform Compatibility
-
-- Avoid platform-specific assumptions.
-- Check Windows, Linux and Android compatibility.
-- Consider Android/Termux networking limitations.
-- Keep build instructions platform-aware.
-
-## 7. Coding Rules
-
-- Use meaningful variable and function names.
-- Prefer small and focused functions.
-- Handle Result and Option explicitly.
-- Avoid unnecessary unwrap() and expect().
-- Document complex networking logic.
-- Add tests for new functionality.
-
-## 8. Git Workflow
-
-- Never modify main directly.
-- Use feature branches.
-- Keep commits small and descriptive.
-- Review changes before committing.
-- Do not overwrite unrelated user changes.
-- Do not push or merge without authorization.
-
-## 9. Task Workflow
-
-For every development task:
-
-1. Inspect relevant source files.
-2. Understand existing implementation.
-3. Identify affected modules.
-4. Propose a short implementation plan.
-5. Make minimal necessary changes.
-6. Run relevant tests and checks.
-7. Review the final diff.
-8. Update documentation when necessary.
-
-## 10. Important Restrictions
-
-- Do not rewrite the entire application for a small fix.
-- Do not introduce new dependencies without justification.
-- Do not assume a feature works without testing it.
-- Do not change the public CLI interface unnecessarily.
-- Ask before making breaking architectural changes.
+## Before you finish
+Update `CHANGELOG.md` for user-visible or security changes, and keep
+`docs/AI_CONTEXT.md` "Known issues" accurate. Do not push, tag, or merge unless
+asked.

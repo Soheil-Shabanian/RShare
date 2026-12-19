@@ -4,7 +4,8 @@ use rand::RngCore;
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
-    DigitallySignedStruct, Error as TlsError, SignatureScheme,
+    server::danger::{ClientCertVerified, ClientCertVerifier},
+    DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,6 +32,7 @@ const CHUNK_SIZE: usize = 256 * 1024;
 const MAX_CONTROL_FRAME: usize = 1024 * 1024;
 const APP_DIR: &str = "RShare";
 const APP_ID: &str = "rshare-v1";
+const VERDICT_TIMEOUT: Duration = Duration::from_secs(120);
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 type StdinLines = tokio::io::Lines<AsyncBufReader<tokio::io::Stdin>>;
 
@@ -58,6 +60,8 @@ enum Frame {
     Text { text: String },
     FileStart { name: String, size: u64, sha256: String },
     FileEnd,
+    /// Result of this side's fingerprint check; both sides must send `accepted: true`.
+    Verdict { accepted: bool },
     Ping,
     Exit,
 }
@@ -105,13 +109,15 @@ fn load_or_create_tls() -> Result<(TlsAcceptor, TlsConnector)> {
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)?
         .ok_or_else(|| anyhow!("TLS private key is missing"))?;
 
+    // Both sides present the same long-lived identity certificate, so each side
+    // can compute and verify the *other* side's fingerprint (mutual TLS).
     let server = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_client_cert_verifier(Arc::new(TrustOnFirstUseClientVerifier))
+        .with_single_cert(certs.clone(), key.clone_key())?;
     let client = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(TrustOnFirstUseVerifier))
-        .with_no_client_auth();
+        .with_client_auth_cert(certs, key)?;
     Ok((TlsAcceptor::from(Arc::new(server)), TlsConnector::from(Arc::new(client))))
 }
 
@@ -122,6 +128,27 @@ impl ServerCertVerifier for TrustOnFirstUseVerifier {
         // The certificate is pinned by its SHA-256 fingerprint immediately after the handshake,
         // before any application data is sent. TLS still verifies handshake signatures below.
         Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        let provider = rustls::crypto::ring::default_provider();
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &provider.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        let provider = rustls::crypto::ring::default_provider();
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &provider.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct TrustOnFirstUseClientVerifier;
+impl ClientCertVerifier for TrustOnFirstUseClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] { &[] }
+    fn verify_client_cert(&self, _end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _now: UnixTime) -> std::result::Result<ClientCertVerified, TlsError> {
+        // Identity is pinned by fingerprint after the handshake (see verify_peer_mutually).
+        Ok(ClientCertVerified::assertion())
     }
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, TlsError> {
         let provider = rustls::crypto::ring::default_provider();
@@ -200,7 +227,7 @@ async fn receive_session<R: AsyncRead + Unpin>(mut reader: R, peer_name: String,
         };
         match frame {
             Frame::Text { text } => println!("\n\x1b[36m[{}]\x1b[0m {}", peer_name, text),
-            Frame::Ping => {},
+            Frame::Ping | Frame::Verdict { .. } => {},
             Frame::Exit => { println!("\n[{}] disconnected", peer_name); break; },
             Frame::FileStart { name, size, sha256 } => {
                 let name = safe_filename(&name)?;
@@ -298,6 +325,33 @@ async fn check_trust(peer: &str, fingerprint: &str, lines: &mut StdinLines) -> R
     Ok(())
 }
 
+/// Runs the local fingerprint check, then exchanges verdicts with the peer.
+/// The session may start only if BOTH users accepted. Any rejection, error,
+/// unexpected frame or timeout fails closed.
+async fn verify_peer_mutually<S>(stream: &mut S, peer: &str, fingerprint: &str, lines: &mut StdinLines) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let local = check_trust(peer, fingerprint, lines).await;
+    // Always tell the peer our decision, even when it is "no".
+    let _ = write_frame(stream, &Frame::Verdict { accepted: local.is_ok() }).await;
+    local?;
+    println!("Waiting for the other device to verify your fingerprint...");
+    match time::timeout(VERDICT_TIMEOUT, read_frame(stream)).await {
+        Ok(Ok(Frame::Verdict { accepted: true })) => Ok(()),
+        Ok(Ok(Frame::Verdict { accepted: false })) => bail!("the other device did not trust this device; connection closed"),
+        Ok(Ok(_)) => bail!("unexpected message during fingerprint verification; connection closed"),
+        Ok(Err(e)) => bail!("fingerprint verification failed: {e}"),
+        Err(_) => bail!("the other device did not answer fingerprint verification in time; connection closed"),
+    }
+}
+
+fn peer_fingerprint(certs: Option<&[CertificateDer<'_>]>) -> Result<String> {
+    let certs = certs.ok_or_else(|| anyhow!("peer did not provide a certificate"))?;
+    let first = certs.first().ok_or_else(|| anyhow!("peer certificate chain is empty"))?;
+    Ok(hex::encode(Sha256::digest(first.as_ref())))
+}
+
 async fn run_listener(
     acceptor: TlsAcceptor,
     incoming_tx: mpsc::Sender<tokio_rustls::server::TlsStream<TcpStream>>,
@@ -313,7 +367,7 @@ async fn run_listener(
             let result = time::timeout(Duration::from_secs(12), acceptor.accept(stream)).await;
             match result {
                 Ok(Ok(tls)) => {
-                    println!("\n\x1b[32mSecure connection established from {}\x1b[0m", addr.ip());
+                    println!("\nIncoming TLS connection from {} (fingerprint verification pending)", addr.ip());
                     if tx.send(tls).await.is_err() {
                         eprintln!("Incoming session could not be handed to the command loop.");
                     }
@@ -475,13 +529,12 @@ async fn connect_peer(
         .with_context(|| format!("cannot connect to {}; check firewall and TCP port {TCP_PORT}", peer.addr))?;
     stream.set_nodelay(true)?;
     let server_name = ServerName::try_from("localhost".to_string()).map_err(|_| anyhow!("invalid TLS server name"))?;
-    let tls = time::timeout(Duration::from_secs(12), connector.connect(server_name, stream))
+    let mut tls = time::timeout(Duration::from_secs(12), connector.connect(server_name, stream))
         .await
         .map_err(|_| anyhow!("TLS handshake timed out"))?
         .context("TLS handshake failed")?;
-    let certs = tls.get_ref().1.peer_certificates().ok_or_else(|| anyhow!("peer did not provide a certificate"))?;
-    let fingerprint = hex::encode(Sha256::digest(certs[0].as_ref()));
-    check_trust(&peer.name, &fingerprint, lines).await?;
+    let fingerprint = peer_fingerprint(tls.get_ref().1.peer_certificates())?;
+    verify_peer_mutually(&mut tls, &peer.name, &fingerprint, lines).await?;
     println!("\x1b[32mConnected securely to {} ({})\x1b[0m", peer.name, peer.addr);
     interactive_session(tls, peer.name, save_path, lines).await
 }
@@ -550,7 +603,7 @@ async fn main() -> Result<()> {
 
     println!("\n\x1b[1;36m╔══════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[1;36m║                 RShare                   ║\x1b[0m");
-    println!("\x1b[1;36m║       \x1b[1;32mSecure Peer-to-Peer LAN\x1b[1;36m             ║\x1b[0m");
+    println!("\x1b[1;36m║       \x1b[1;32mSecure Peer-to-Peer LAN\x1b[1;36m            ║\x1b[0m");
     println!("\x1b[1;36m╚══════════════════════════════════════════╝\x1b[0m");
     println!("\x1b[1mRShare v{APP_VERSION}\x1b[0m\nDevice: \x1b[1;33m{name}\x1b[0m\nTCP: {TCP_PORT} | Discovery: UDP {DISCOVERY_PORT}\nSave directory: {}", save_path.display());
     println!("\nKeep this program open on both devices. Discovery may take a few seconds.");
@@ -564,7 +617,7 @@ async fn main() -> Result<()> {
         println!("  \x1b[1;32m[3]\x1b[0m  Connect manually by IP");
         println!("  \x1b[1;32m[4]\x1b[0m  Show save directory");
         println!("  \x1b[1;31m[0]\x1b[0m  Exit");
-        println!("\x1b[1;34m└────────────────────────────────────────┘\x1b[0m");
+        println!("\x1b[1;34m└─────────────────────────────────────────┘\x1b[0m");
         print!("\x1b[1;35mRShare $>\x1b[0m ");
         std::io::stdout().flush()?;
 
@@ -577,8 +630,17 @@ async fn main() -> Result<()> {
             line = lines.next_line() => MenuEvent::Input(line),
         };
         match event {
-            MenuEvent::Incoming(Some(tls)) => {
+            MenuEvent::Incoming(Some(mut tls)) => {
                 let peer_ip = tls.get_ref().0.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "peer".into());
+                let verified = match peer_fingerprint(tls.get_ref().1.peer_certificates()) {
+                    Ok(fp) => verify_peer_mutually(&mut tls, &peer_ip, &fp, &mut lines).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = verified {
+                    eprintln!("Incoming connection rejected: {e:#}");
+                    continue;
+                }
+                println!("\x1b[32mSecure connection established with {peer_ip}\x1b[0m");
                 if let Err(e) = interactive_session(tls, peer_ip, save_path.clone(), &mut lines).await {
                     eprintln!("Incoming session ended: {e:#}");
                 }
@@ -628,6 +690,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), b"x").unwrap();
         assert_eq!(unique_destination(dir.path(), "a.txt").file_name().unwrap(), "a (1).txt");
+    }
+    #[test]
+    fn verdict_frame_round_trips() {
+        let json = serde_json::to_string(&Frame::Verdict { accepted: false }).unwrap();
+        assert_eq!(json, r#"{"type":"verdict","accepted":false}"#);
+        assert!(matches!(serde_json::from_str::<Frame>(&json).unwrap(), Frame::Verdict { accepted: false }));
+    }
+    #[test]
+    fn peer_fingerprint_requires_a_certificate() {
+        assert!(peer_fingerprint(None).is_err());
+        assert!(peer_fingerprint(Some(&[])).is_err());
     }
     #[test]
     fn hashes_file() {
