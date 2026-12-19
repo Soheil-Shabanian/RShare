@@ -46,11 +46,17 @@ RShare is a lightweight terminal application for transferring files and text dir
    ```shell
    cd /storage/emulated/0/download/
    ```
-4. Then run this:
+   If you get an access error(Permission Denied), run this:
+   
+   ```shell
+   termux-setup-storage
+   ```
+   
+5. Then run this:
    ```shell
    bash installer_termux.sh
    ```
-5. Now every time you want to run ``rshare``, just type:
+6. Now every time you want to run ``rshare``, just type:
     ```shell
    rshare
    ```
