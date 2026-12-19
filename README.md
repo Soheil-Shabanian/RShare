@@ -6,7 +6,7 @@
 **Fast, peer-to-peer file and text sharing over your local network.**
 
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.5.0-blue)](https://github.com/Soheil-Shabanian/RShare/releases/tag/v0.5.0)
+[![Version](https://img.shields.io/badge/version-0.4.1-blue)](https://github.com/Soheil-Shabanian/RShare/releases/tag/v0.5.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 </div>
