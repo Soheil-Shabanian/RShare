@@ -34,6 +34,7 @@ RShare is a lightweight terminal application for transferring files and text dir
 ## Linux
 1. Download the ``rshare_linux_arch_x86_64`` from the release.
 2. Run this:
+
     ```shell
    ./rshare_linux_arch_x86_64
    ```
